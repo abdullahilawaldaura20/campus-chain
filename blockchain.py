@@ -13,6 +13,7 @@ private data like emails or phone numbers.
 
 import hashlib
 from datetime import datetime, timezone
+from sqlalchemy.exc import IntegrityError
 from extensions import db
 from models import BlockchainBlock
 
@@ -35,7 +36,18 @@ def _get_last_block():
 
 
 def init_genesis_block_if_needed():
-    """Call once at startup. Creates block #0 if the chain is empty."""
+    """
+    Call once at startup. Creates block #0 if the chain is empty.
+
+    Production servers (gunicorn) commonly run more than one worker
+    process, and each worker calls create_app() independently at
+    startup. That means this function can run in parallel across
+    workers, and two of them can both see an empty chain and both try
+    to insert the genesis block a few milliseconds apart. The unique
+    constraint on current_hash is what actually prevents duplicate
+    genesis blocks — this try/except just makes sure that expected
+    race loses gracefully instead of crashing the worker.
+    """
     if BlockchainBlock.query.first() is not None:
         return
 
@@ -52,7 +64,12 @@ def init_genesis_block_if_needed():
         current_hash=genesis_hash,
     )
     db.session.add(genesis)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        # Another worker won the race and already inserted the genesis
+        # block — that's fine, the chain still ends up with exactly one.
+        db.session.rollback()
 
 
 def add_block(transaction):
